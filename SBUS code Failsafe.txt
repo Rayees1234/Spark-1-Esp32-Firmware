@@ -1,0 +1,293 @@
+/*
+  ESP32 WiFi to SBUS Receiver (Radiolink F722 Compatible)
+  -------------------------------------------------------
+  WiFi AP:       "DroneAP"
+  Password:      "drone1234"
+  WebSocket IP:  192.168.4.1
+  Output Pin:    GPIO 17 (TX2) -> FC SBUS/RX Pin
+  
+  WIRING:
+  ESP32 GPIO 17 (TX2) → FC UART RX (e.g., UART1 RX)
+  ESP32 GND           → FC GND
+  
+  BETAFLIGHT SETUP:
+  1. Ports Tab: Enable "Serial RX" on the UART you connected
+  2. Configuration Tab:
+     - Receiver: "Serial-based receiver"
+     - Serial Receiver Provider: "SBUS"
+  3. Receiver Tab: Check channel values
+  
+  FAILSAFE FEATURE:
+  - Auto-landing: Gradually lowers throttle over 5 seconds
+  - Centers roll/pitch for stable descent
+  - Auto-disarms when throttle reaches 1000
+*/
+
+#include <WiFi.h>
+#include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+#include <ArduinoJson.h>
+#include <HardwareSerial.h>
+
+// ================= USER CONFIG =================
+const char *ssid = "DroneAP";
+const char *password = "drone1234";
+
+// SBUS uses inverted serial on TX2 (GPIO 17)
+HardwareSerial sbusSerial(2); // Use UART2
+#define SBUS_TX_PIN 17
+
+// ================= SBUS CONFIG =================
+#define SBUS_CHANNELS 16
+#define SBUS_FRAME_SIZE 25
+#define SBUS_UPDATE_RATE 14 // ~70Hz (14ms between frames)
+
+// Channel values (988-2012 range, center 1500)
+volatile uint16_t channels[SBUS_CHANNELS];
+
+// SBUS frame buffer
+uint8_t sbusFrame[SBUS_FRAME_SIZE];
+
+// Failsafe
+unsigned long lastPacketTime = 0;
+#define FAILSAFE_TIMEOUT 300
+
+// Auto-Landing Variables
+bool autoLandingActive = false;
+uint16_t landingThrottle = 1000;
+unsigned long landingStartTime = 0;
+#define LANDING_DURATION 5000  // 5 seconds to land
+#define LANDING_UPDATE_RATE 50 // Update throttle every 50ms
+
+// Server
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
+
+// Timing
+unsigned long lastSbusUpdate = 0;
+
+// ================= SBUS FUNCTIONS =================
+
+// Convert channel value (1000-2000) to SBUS format (172-1811)
+uint16_t channelToSbus(uint16_t value) {
+  // SBUS uses 11-bit values (0-2047)
+  // Standard mapping: 1000us = 172, 1500us = 992, 2000us = 1811
+  value = constrain(value, 1000, 2000);
+  return map(value, 1000, 2000, 172, 1811);
+}
+
+// Build SBUS frame
+void buildSbusFrame() {
+  // Convert channels to SBUS format
+  uint16_t sbus[SBUS_CHANNELS];
+  for (int i = 0; i < SBUS_CHANNELS; i++) {
+    sbus[i] = channelToSbus(channels[i]);
+  }
+
+  // SBUS Frame Structure (25 bytes)
+  sbusFrame[0] = 0x0F; // Header
+
+  // Pack 11-bit channel data into bytes
+  sbusFrame[1]  = (uint8_t)((sbus[0] & 0x07FF));
+  sbusFrame[2]  = (uint8_t)((sbus[0] & 0x07FF) >> 8 | (sbus[1] & 0x07FF) << 3);
+  sbusFrame[3]  = (uint8_t)((sbus[1] & 0x07FF) >> 5 | (sbus[2] & 0x07FF) << 6);
+  sbusFrame[4]  = (uint8_t)((sbus[2] & 0x07FF) >> 2);
+  sbusFrame[5]  = (uint8_t)((sbus[2] & 0x07FF) >> 10 | (sbus[3] & 0x07FF) << 1);
+  sbusFrame[6]  = (uint8_t)((sbus[3] & 0x07FF) >> 7 | (sbus[4] & 0x07FF) << 4);
+  sbusFrame[7]  = (uint8_t)((sbus[4] & 0x07FF) >> 4 | (sbus[5] & 0x07FF) << 7);
+  sbusFrame[8]  = (uint8_t)((sbus[5] & 0x07FF) >> 1);
+  sbusFrame[9]  = (uint8_t)((sbus[5] & 0x07FF) >> 9 | (sbus[6] & 0x07FF) << 2);
+  sbusFrame[10] = (uint8_t)((sbus[6] & 0x07FF) >> 6 | (sbus[7] & 0x07FF) << 5);
+  sbusFrame[11] = (uint8_t)((sbus[7] & 0x07FF) >> 3);
+  sbusFrame[12] = (uint8_t)((sbus[8] & 0x07FF));
+  sbusFrame[13] = (uint8_t)((sbus[8] & 0x07FF) >> 8 | (sbus[9] & 0x07FF) << 3);
+  sbusFrame[14] = (uint8_t)((sbus[9] & 0x07FF) >> 5 | (sbus[10] & 0x07FF) << 6);
+  sbusFrame[15] = (uint8_t)((sbus[10] & 0x07FF) >> 2);
+  sbusFrame[16] = (uint8_t)((sbus[10] & 0x07FF) >> 10 | (sbus[11] & 0x07FF) << 1);
+  sbusFrame[17] = (uint8_t)((sbus[11] & 0x07FF) >> 7 | (sbus[12] & 0x07FF) << 4);
+  sbusFrame[18] = (uint8_t)((sbus[12] & 0x07FF) >> 4 | (sbus[13] & 0x07FF) << 7);
+  sbusFrame[19] = (uint8_t)((sbus[13] & 0x07FF) >> 1);
+  sbusFrame[20] = (uint8_t)((sbus[13] & 0x07FF) >> 9 | (sbus[14] & 0x07FF) << 2);
+  sbusFrame[21] = (uint8_t)((sbus[14] & 0x07FF) >> 6 | (sbus[15] & 0x07FF) << 5);
+  sbusFrame[22] = (uint8_t)((sbus[15] & 0x07FF) >> 3);
+
+  // Flags byte
+  sbusFrame[23] = 0x00; // No digital channels, no failsafe, no frame lost
+  
+  // Footer
+  sbusFrame[24] = 0x00;
+}
+
+// Send SBUS frame
+void sendSbus() {
+  buildSbusFrame();
+  sbusSerial.write(sbusFrame, SBUS_FRAME_SIZE);
+}
+
+// ================= AUTO-LANDING FUNCTION =================
+void handleAutoLanding() {
+  unsigned long elapsedTime = millis() - landingStartTime;
+  
+  if (elapsedTime < LANDING_DURATION) {
+    // Calculate gradual throttle reduction
+    // From current throttle down to 1000 over LANDING_DURATION
+    float progress = (float)elapsedTime / (float)LANDING_DURATION;
+    uint16_t targetThrottle = landingThrottle - (uint16_t)((landingThrottle - 1000) * progress);
+    
+    channels[2] = targetThrottle; // Throttle
+    channels[0] = 1500; // Roll center
+    channels[1] = 1500; // Pitch center
+    channels[3] = 1500; // Yaw center
+    
+    // Print landing status every 500ms
+    static unsigned long lastLandingPrint = 0;
+    if (millis() - lastLandingPrint > 500) {
+      Serial.printf("🛬 AUTO-LANDING: Throttle %d → 1000 [%d%%]\n", 
+                    targetThrottle, (int)(progress * 100));
+      lastLandingPrint = millis();
+    }
+  } else {
+    // Landing complete
+    channels[0] = 1500; // Roll center
+    channels[1] = 1500; // Pitch center
+    channels[2] = 1000; // Throttle LOW
+    channels[3] = 1500; // Yaw center
+    channels[4] = 1000; // Disarm
+    
+    if (autoLandingActive) {
+      Serial.println("✓ AUTO-LANDING COMPLETE - DISARMED\n");
+      autoLandingActive = false;
+    }
+  }
+}
+
+// ================= WEBSOCKET HANDLER =================
+void handleWS(void *arg, uint8_t *data, size_t len) {
+  StaticJsonDocument<512> doc;
+  DeserializationError error = deserializeJson(doc, data, len);
+
+  if (error) return;
+
+  // AETR Mapping: Roll(0), Pitch(1), Throttle(2), Yaw(3)
+  if (doc.containsKey("roll"))     channels[0] = doc["roll"];
+  if (doc.containsKey("pitch"))    channels[1] = doc["pitch"];
+  if (doc.containsKey("throttle")) channels[2] = doc["throttle"];
+  if (doc.containsKey("yaw"))      channels[3] = doc["yaw"];
+  if (doc.containsKey("aux1"))     channels[4] = doc["aux1"];
+  if (doc.containsKey("aux2"))     channels[5] = doc["aux2"];
+
+  // Constrain values
+  for (int i = 0; i < 6; i++) {
+    channels[i] = constrain(channels[i], 1000, 2000);
+  }
+
+  lastPacketTime = millis();
+  
+  // Cancel auto-landing if signal restored
+  if (autoLandingActive) {
+    autoLandingActive = false;
+    Serial.println("✓ Signal Restored - Auto-landing Cancelled\n");
+  }
+  
+  // Print values
+  Serial.printf("CH: Roll:%4d Pitch:%4d Throttle:%4d Yaw:%4d | Aux1:%4d Aux2:%4d\n",
+                channels[0], channels[1], channels[2], channels[3], channels[4], channels[5]);
+}
+
+void onWSEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, 
+               AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    handleWS(arg, data, len);
+  } else if (type == WS_EVT_CONNECT) {
+    Serial.printf("\n✓ Transmitter Connected (ID: %u)\n", client->id());
+  } else if (type == WS_EVT_DISCONNECT) {
+    Serial.printf("\n✗ Transmitter Disconnected (ID: %u)\n", client->id());
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // Initialize SBUS Serial (100000 baud, 8E2, inverted)
+  sbusSerial.begin(100000, SERIAL_8E2, -1, SBUS_TX_PIN, true); // true = inverted
+
+  // Initialize safe channel values
+  channels[0] = 1500;  // Roll
+  channels[1] = 1500;  // Pitch
+  channels[2] = 1000;  // Throttle LOW
+  channels[3] = 1500;  // Yaw
+  channels[4] = 1000;  // Aux1 (Arm)
+  channels[5] = 1000;  // Aux2 (Mode)
+  for (int i = 6; i < SBUS_CHANNELS; i++) {
+    channels[i] = 1500;
+  }
+
+  // WiFi Setup
+  Serial.println("\n╔════════════════════════════════════╗");
+  Serial.println("║   ESP32 SBUS TRANSMITTER v2.0     ║");
+  Serial.println("║     AUTO-LANDING FAILSAFE         ║");
+  Serial.println("╚════════════════════════════════════╝\n");
+  
+  WiFi.softAP(ssid, password);
+  Serial.println("✓ WiFi AP Active");
+  Serial.printf("  Network:  %s\n", ssid);
+  Serial.printf("  Password: %s\n", password);
+  Serial.printf("  IP:       %s\n", WiFi.softAPIP().toString().c_str());
+  Serial.println("  WebSocket: ws://192.168.4.1/ws\n");
+
+  // WebSocket Setup
+  ws.onEvent(onWSEvent);
+  server.addHandler(&ws);
+  server.begin();
+
+  Serial.println("✓ SBUS Output Active on GPIO 17 (TX2)");
+  Serial.println("✓ Auto-Landing Failsafe: 5 second descent");
+  Serial.println("\n--- WIRING CHECK ---");
+  Serial.println("ESP32 GPIO 17 → FC UART RX");
+  Serial.println("ESP32 GND     → FC GND");
+  Serial.println("\n--- BETAFLIGHT SETUP ---");
+  Serial.println("1. Ports: Enable 'Serial RX' on connected UART");
+  Serial.println("2. Config: Set receiver to 'SBUS'");
+  Serial.println("3. Receiver: Check channel values\n");
+  Serial.println("--- WAITING FOR TRANSMITTER ---\n");
+}
+
+// ================= LOOP =================
+void loop() {
+  static bool failsafeActive = false;
+
+  // Send SBUS frames at ~70Hz
+  if (millis() - lastSbusUpdate >= SBUS_UPDATE_RATE) {
+    lastSbusUpdate = millis();
+    sendSbus();
+  }
+
+  // Failsafe check
+  if (millis() - lastPacketTime > FAILSAFE_TIMEOUT && lastPacketTime > 0) {
+    if (!failsafeActive) {
+      Serial.println("\n⚠ FAILSAFE ACTIVE - SIGNAL LOST ⚠");
+      Serial.println("🛬 Initiating Auto-Landing Sequence...\n");
+      
+      // Initialize auto-landing
+      autoLandingActive = true;
+      failsafeActive = true;
+      landingThrottle = channels[2]; // Save current throttle
+      landingStartTime = millis();
+    }
+    
+    // Execute auto-landing
+    if (autoLandingActive) {
+      handleAutoLanding();
+    }
+    
+  } else if (failsafeActive && millis() - lastPacketTime <= FAILSAFE_TIMEOUT) {
+    Serial.println("✓ Signal Restored\n");
+    failsafeActive = false;
+    autoLandingActive = false;
+  }
+
+  ws.cleanupClients();
+  delay(1);
+}

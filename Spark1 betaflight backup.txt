@@ -1,0 +1,91 @@
+2025-12-24 @16:34:07 -- OS: Windows
+
+2025-12-24 @16:34:07 -- Configurator: 10.10.0 (c97deaf)
+
+2025-12-24 @16:34:17 -- Serial port successfully opened with ID: 1
+
+2025-12-24 @16:34:17 -- MultiWii API version: 1.46.0
+
+2025-12-24 @16:34:17 -- Flight controller info, identifier: BTFL, version: 4.5.3
+
+2025-12-24 @16:34:17 -- Running firmware released on: Dec 14 2025 15:47:52
+
+2025-12-24 @16:34:17 -- Board: RALI/RADIOLINKF722(STM32F7X2), version: 0
+
+2025-12-24 @16:34:17 -- Unique device ID: 0x2b00253432500d20383650
+
+2025-12-24 @16:34:17 -- Build Key: a8619b2fde62a1d8fc5ea0313a8bfaa6
+
+2025-12-24 @16:34:17 -- Craft name:
+
+2025-12-24 @16:34:17 -- Arming Disabled
+
+2025-12-24 @16:34:22 -- CLI mode detected
+
+
+
+
+Entering CLI Mode, type 'exit' to return, or 'help'
+
+# diff all
+
+# version
+# Betaflight / STM32F7X2 (S7X2) 4.5.3 Dec 14 2025 / 15:47:52 (0e533ba76) MSP API: 1.46
+# config rev: 83ee891
+
+# start the command batch
+batch start
+
+# reset configuration to default settings
+defaults nosave
+
+board_name RADIOLINKF722
+manufacturer_id RALI
+mcu_id 002b00253432500d20383650
+signature 
+
+# feature
+feature MOTOR_STOP
+feature LED_STRIP
+feature OSD
+
+# serial
+serial 1 64 115200 57600 0 115200
+serial 2 1 115200 57600 0 115200
+
+# aux
+aux 0 0 0 1000 2025 0 0
+
+# adjrange
+adjrange 0 0 0 975 2000 0 0 0 0
+
+# master
+set acc_calibration = 164,-92,-16,1
+set motor_pwm_protocol = PWM
+set failsafe_switch_mode = KILL
+set failsafe_procedure = AUTO-LAND
+
+profile 0
+
+profile 1
+
+profile 2
+
+profile 3
+
+# restore original profile selection
+profile 0
+
+rateprofile 0
+
+rateprofile 1
+
+rateprofile 2
+
+rateprofile 3
+
+# restore original rateprofile selection
+rateprofile 0
+
+# save configuration
+save

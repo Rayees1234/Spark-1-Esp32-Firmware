@@ -1,0 +1,75 @@
+# diff all defaults
+
+# version
+# Betaflight / STM32F7X2 (S7X2) 4.5.3 Dec 14 2025 / 15:47:52 (0e533ba76) MSP API: 1.46
+# config rev: 83ee891
+
+# start the command batch
+batch start
+
+# reset configuration to default settings
+defaults nosave
+
+board_name RADIOLINKF722
+manufacturer_id RALI
+mcu_id 002b00253432500d20383650
+signature 
+#feature -LED_STRIP
+#feature -OSD
+
+# feature
+feature LED_STRIP
+feature OSD
+
+# serial
+#serial 1 0 115200 57600 0 115200
+serial 1 64 115200 57600 0 115200
+#serial 2 0 115200 57600 0 115200
+serial 2 1 115200 57600 0 115200
+
+# aux
+#aux 0 0 0 900 900 0 0
+aux 0 0 0 950 2050 0 0
+
+# adjrange
+#adjrange 0 0 0 900 900 0 0 0 0
+adjrange 0 0 1 975 1975 0 0 0 0
+#adjrange 1 0 0 900 900 0 0 0 0
+adjrange 1 0 0 975 2000 0 0 0 0
+#adjrange 2 0 0 900 900 0 0 0 0
+adjrange 2 0 2 950 2025 0 0 0 0
+#adjrange 3 0 0 900 900 0 0 0 0
+adjrange 3 0 3 900 925 0 0 0 0
+
+# master
+#set acc_calibration = 0,0,0,0
+set acc_calibration = 105,-83,-21,1
+#set min_throttle = 1070
+set min_throttle = 1000
+#set motor_pwm_protocol = DISABLED
+set motor_pwm_protocol = PWM
+
+profile 0
+
+profile 1
+
+profile 2
+
+profile 3
+
+# restore original profile selection
+profile 0
+
+rateprofile 0
+
+rateprofile 1
+
+rateprofile 2
+
+rateprofile 3
+
+# restore original rateprofile selection
+rateprofile 0
+
+# save configuration
+save

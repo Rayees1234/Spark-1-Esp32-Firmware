@@ -1,0 +1,12 @@
+# Dependencies / Build
+.pio/
+.vscode/
+build/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+*.swp
+*.swo

@@ -1,0 +1,327 @@
+/*
+ * ESP32 BLDC Motor Control via ESC - Fixed Version with Proper PWM
+ * 
+ * This version uses ESP32 Servo library for precise 1000-2000μs PWM control
+ * Compatible with all ESP32 Arduino core versions
+ * 
+ * Hardware Connections:
+ * - ESC Signal Wire: GPIO 13 (PWM output)
+ * - ESC Power: Connect to appropriate power supply (NOT ESP32!)
+ * - ESC Ground: Connect to ESP32 GND
+ * 
+ * Serial Commands:
+ * - Type 0-100: Set motor speed percentage (e.g., "50" for 50% speed)
+ * - 'S' or 's': Emergency stop
+ * - 'R' or 'r': Restart system
+ * - 'T' or 't': Show current status
+ */
+
+#include <ESP32Servo.h>  // Include ESP32Servo library for precise PWM
+
+// Pin definitions
+#define ESC_PIN 13          // PWM output to ESC
+#define LED_PIN 2           // Built-in LED for status indication
+
+// PWM parameters for precise ESC control (in microseconds)
+#define PWM_MIN_US 1000     // Minimum pulse width (1000 microseconds)
+#define PWM_MAX_US 2000     // Maximum pulse width (2000 microseconds)
+#define PWM_ARM_US 1000     // Arming signal (same as minimum)
+
+// Safety and control parameters
+#define MAX_ACCELERATION 20 // Maximum change in microseconds per update
+#define UPDATE_INTERVAL 50  // Update interval in milliseconds
+#define ARMING_DELAY 3000   // Arming delay in milliseconds
+
+// Global variables
+Servo esc;                      // Create servo object for ESC control
+int currentPulseWidth = PWM_MIN_US;     // Current pulse width in microseconds
+int targetPulseWidth = PWM_MIN_US;      // Target pulse width in microseconds
+int targetSpeedPercent = 0;             // Target speed as percentage (0-100)
+bool escArmed = false;                  // ESC arming status
+unsigned long lastUpdate = 0;
+unsigned long armingStartTime = 0;
+bool armingInProgress = false;
+String inputString = "";                // String to hold incoming serial data
+bool stringComplete = false;            // Flag for complete string received
+
+// Function prototypes
+void initializeESC();
+void armESC();
+void updateMotorSpeed();
+void emergencyStop();
+void processSerialCommand();
+void setSpeedPercent(int percent);
+void blinkLED(int times, int delayMs);
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("ESP32 BLDC Motor ESC Control - Fixed Version with Proper PWM");
+  Serial.println("============================================================");
+  
+  // Initialize pins
+  pinMode(LED_PIN, OUTPUT);
+  
+  // Configure ESC with ESP32Servo library
+  Serial.println("Configuring ESC PWM with ESP32Servo library...");
+  esc.setPeriodHertz(50);       // Set PWM frequency to 50Hz
+  esc.attach(ESC_PIN, PWM_MIN_US, PWM_MAX_US);  // Attach with precise timing
+  
+  // Print PWM configuration details
+  Serial.println("PWM Configuration:");
+  Serial.printf("- Frequency: 50 Hz (20ms period)\n");
+  Serial.printf("- Pulse Width Range: %d μs to %d μs\n", PWM_MIN_US, PWM_MAX_US);
+  Serial.printf("- Using GPIO %d for ESC control\n", ESC_PIN);
+  
+  // Initialize ESC
+  initializeESC();
+  
+  // Start arming sequence
+  armESC();
+  
+  Serial.println("Setup complete. System ready.");
+  Serial.println("");
+  Serial.println("SPEED CONTROL COMMANDS:");
+  Serial.println("- Type 0-100: Set speed percentage (e.g., '25' for 25% speed)");
+  Serial.println("- Type 'S': Emergency stop");
+  Serial.println("- Type 'R': Restart system");
+  Serial.println("- Type 'T': Show current status");
+  Serial.println("============================================================");
+  
+  blinkLED(3, 200); // Indicate successful setup
+}
+
+void loop() {
+  unsigned long currentTime = millis();
+  
+  // Handle arming sequence
+  if (armingInProgress && !escArmed) {
+    if (currentTime - armingStartTime >= ARMING_DELAY) {
+      escArmed = true;
+      armingInProgress = false;
+      Serial.println("ESC ARMED SUCCESSFULLY!");
+      Serial.println("Motor ready for control - beeping should stop now!");
+      Serial.println("Type your speed (0-100) and press Enter...");
+      blinkLED(5, 100); // Indicate arming complete
+    } else {
+      // Blink LED during arming
+      if ((currentTime / 250) % 2 == 0) {
+        digitalWrite(LED_PIN, HIGH);
+      } else {
+        digitalWrite(LED_PIN, LOW);
+      }
+    }
+  }
+  
+  // Process serial commands
+  processSerialCommand();
+  
+  // Update motor speed at regular intervals
+  if (currentTime - lastUpdate >= UPDATE_INTERVAL) {
+    if (escArmed) {
+      // Update motor speed with acceleration limiting
+      updateMotorSpeed();
+      
+      // Send PWM signal to ESC using writeMicroseconds
+      esc.writeMicroseconds(currentPulseWidth);
+      
+      // Debug output (only show if speed is changing)
+      static int lastPrintedPulse = -1;
+      if (currentPulseWidth != lastPrintedPulse) {
+        Serial.printf("Speed: %d%%, Pulse: %dμs, Status: %s\n", 
+                      targetSpeedPercent, currentPulseWidth,
+                      (currentPulseWidth == targetPulseWidth) ? "Reached" : "Changing");
+        lastPrintedPulse = currentPulseWidth;
+      }
+    }
+    
+    lastUpdate = currentTime;
+  }
+  
+  delay(1); // Small delay to prevent watchdog issues
+}
+
+void initializeESC() {
+  Serial.println("Initializing ESC with precise PWM timing...");
+  
+  // Set initial PWM to minimum (1000μs - motor off)
+  esc.writeMicroseconds(PWM_MIN_US);
+  currentPulseWidth = PWM_MIN_US;
+  targetPulseWidth = PWM_MIN_US;
+  
+  Serial.printf("ESC initialized with %dμs pulse width (motor off)\n", PWM_MIN_US);
+}
+
+void armESC() {
+  Serial.println("Starting ESC arming sequence...");
+  Serial.println("IMPORTANT: Ensure motor is secure and area is clear!");
+  
+  // Send arming signal (1000μs pulse)
+  esc.writeMicroseconds(PWM_ARM_US);
+  
+  // Start arming timer
+  armingStartTime = millis();
+  armingInProgress = true;
+  
+  Serial.printf("Sending %dμs arming signal...\n", PWM_ARM_US);
+  Serial.printf("Arming in progress... Please wait %d seconds\n", ARMING_DELAY/1000);
+  Serial.println("LED will blink during arming - beeping should stop when armed!");
+}
+
+void processSerialCommand() {
+  // Read serial input
+  while (Serial.available()) {
+    char inChar = (char)Serial.read();
+    
+    if (inChar == '\n' || inChar == '\r') {
+      stringComplete = true;
+    } else {
+      inputString += inChar;
+    }
+  }
+  
+  // Process complete command
+  if (stringComplete) {
+    inputString.trim(); // Remove whitespace
+    
+    if (inputString.length() > 0) {
+      char firstChar = inputString.charAt(0);
+      
+      // Handle single character commands
+      if (inputString.length() == 1) {
+        if (firstChar == 'S' || firstChar == 's') {
+          emergencyStop();
+          Serial.println("EMERGENCY STOP ACTIVATED!");
+        } else if (firstChar == 'R' || firstChar == 'r') {
+          Serial.println("Restarting system...");
+          ESP.restart();
+        } else if (firstChar == 'T' || firstChar == 't') {
+          Serial.printf("STATUS - Armed: %s, Speed: %d%%, Current: %dμs, Target: %dμs\n",
+                        escArmed ? "YES" : "NO", targetSpeedPercent, currentPulseWidth, targetPulseWidth);
+        }
+      }
+      // Handle numeric speed commands
+      else if (isDigit(firstChar)) {
+        int speedValue = inputString.toInt();
+        if (speedValue >= 0 && speedValue <= 100) {
+          setSpeedPercent(speedValue);
+          Serial.printf("Setting motor speed to %d%%\n", speedValue);
+        } else {
+          Serial.println("ERROR: Speed must be 0-100");
+        }
+      }
+      // Handle unknown commands
+      else {
+        Serial.println("UNKNOWN COMMAND");
+        Serial.println("Valid commands: 0-100 (speed %), S (stop), R (restart), T (status)");
+      }
+    }
+    
+    // Clear the string for next command
+    inputString = "";
+    stringComplete = false;
+  }
+}
+
+void setSpeedPercent(int percent) {
+  if (!escArmed) {
+    Serial.println("ERROR: ESC not armed yet. Please wait for arming to complete.");
+    return;
+  }
+  
+  // Constrain to safe range
+  percent = constrain(percent, 0, 100);
+  targetSpeedPercent = percent;
+  
+  // Map percentage to pulse width in microseconds
+  if (percent == 0) {
+    targetPulseWidth = PWM_MIN_US;  // 1000μs (motor off)
+  } else {
+    // Map 1-100% to 1000-2000μs range
+    targetPulseWidth = map(percent, 1, 100, PWM_MIN_US + 10, PWM_MAX_US);
+  }
+  
+  Serial.printf("Target set: %d%% => %dμs pulse width\n", percent, targetPulseWidth);
+}
+
+void updateMotorSpeed() {
+  // Implement smooth acceleration/deceleration
+  int pulseDifference = targetPulseWidth - currentPulseWidth;
+  
+  if (abs(pulseDifference) <= MAX_ACCELERATION) {
+    // If difference is small, set directly to target
+    currentPulseWidth = targetPulseWidth;
+  } else {
+    // Limit acceleration/deceleration rate
+    if (pulseDifference > 0) {
+      currentPulseWidth += MAX_ACCELERATION; // Accelerate
+    } else {
+      currentPulseWidth -= MAX_ACCELERATION; // Decelerate
+    }
+  }
+  
+  // Ensure pulse width stays within bounds
+  currentPulseWidth = constrain(currentPulseWidth, PWM_MIN_US, PWM_MAX_US);
+}
+
+void emergencyStop() {
+  // Immediate stop
+  targetSpeedPercent = 0;
+  targetPulseWidth = PWM_MIN_US;
+  currentPulseWidth = PWM_MIN_US;
+  esc.writeMicroseconds(PWM_MIN_US);
+  
+  // Disarm ESC for safety
+  escArmed = false;
+  armingInProgress = false;
+  
+  // Visual indication
+  for (int i = 0; i < 10; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(50);
+    digitalWrite(LED_PIN, LOW);
+    delay(50);
+  }
+  
+  Serial.println("=== EMERGENCY STOP ACTIVATED ===");
+  Serial.println("Motor stopped - PWM set to 1000μs");
+  Serial.println("System disarmed for safety");
+  Serial.println("Send 'R' to restart system or press reset button");
+}
+
+void blinkLED(int times, int delayMs) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(delayMs);
+    digitalWrite(LED_PIN, LOW);
+    delay(delayMs);
+  }
+}
+
+/*
+ * INSTALLATION INSTRUCTIONS:
+ * 
+ * 1. In Arduino IDE, go to Tools > Manage Libraries
+ * 2. Search for "ESP32Servo" and install it
+ * 3. Copy this code to Arduino IDE
+ * 4. Select your ESP32 board (ESP32 Dev Module)
+ * 5. Upload the code
+ * 6. Open Serial Monitor (115200 baud)
+ * 7. Wait for "ESC ARMED SUCCESSFULLY!" message
+ * 
+ * SPEED CONTROL EXAMPLES:
+ * - Type "0" → 1000μs (motor stop)
+ * - Type "25" → 1250μs (25% speed)
+ * - Type "50" → 1500μs (50% speed)  
+ * - Type "100" → 2000μs (full speed)
+ * 
+ * TROUBLESHOOTING:
+ * - If ESP32Servo library missing: Install it from Library Manager
+ * - If still not working: Try ESP32 Arduino core version 2.0.x
+ * - For older cores: This version should work with all versions
+ * 
+ * SAFETY REMINDERS:
+ * - Start with 10-20% for testing
+ * - Secure motor/propeller firmly
+ * - Use proper power supply for ESC (NOT USB!)
+ * - Keep emergency stop 'S' ready
+ */

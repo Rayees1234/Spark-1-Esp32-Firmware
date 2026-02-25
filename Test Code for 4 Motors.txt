@@ -1,0 +1,438 @@
+/*
+ * ESP32 Quad BLDC Motor Control via 4 ESCs - Fixed Version with Proper PWM
+ * 
+ * This version controls 4 BLDC motors simultaneously using ESP32Servo library
+ * Perfect for quadcopter motor testing or multi-motor applications
+ * 
+ * Hardware Connections:
+ * - ESC 1 Signal Wire: GPIO 13 (Motor 1 - Front Left)
+ * - ESC 2 Signal Wire: GPIO 12 (Motor 2 - Front Right)  
+ * - ESC 3 Signal Wire: GPIO 14 (Motor 3 - Rear Left)
+ * - ESC 4 Signal Wire: GPIO 27 (Motor 4 - Rear Right)
+ * - All ESC Power: Connect to appropriate power supply (NOT ESP32!)
+ * - All ESC Grounds: Connect to ESP32 GND
+ * 
+ * Serial Commands:
+ * - Type 0-100: Set ALL motors to same speed (e.g., "50" for 50% all motors)
+ * - Type M1,50: Set Motor 1 to 50% (M1,M2,M3,M4 for individual control)
+ * - Type 'S' or 's': Emergency stop ALL motors
+ * - Type 'R' or 'r': Restart system
+ * - Type 'T' or 't': Show current status of all motors
+ * - Type 'A' or 'a': Arm all ESCs
+ */
+
+#include <ESP32Servo.h>  // Include ESP32Servo library for precise PWM
+
+// Pin definitions for 4 motors
+#define ESC1_PIN 13         // Motor 1 - Front Left
+#define ESC2_PIN 12         // Motor 2 - Front Right
+#define ESC3_PIN 14         // Motor 3 - Rear Left
+#define ESC4_PIN 27         // Motor 4 - Rear Right
+#define LED_PIN 2           // Built-in LED for status indication
+
+// PWM parameters for precise ESC control (in microseconds)
+#define PWM_MIN_US 1000     // Minimum pulse width (1000 microseconds)
+#define PWM_MAX_US 2000     // Maximum pulse width (2000 microseconds)
+#define PWM_ARM_US 1000     // Arming signal (same as minimum)
+
+// Safety and control parameters
+#define MAX_ACCELERATION 20 // Maximum change in microseconds per update
+#define UPDATE_INTERVAL 50  // Update interval in milliseconds
+#define ARMING_DELAY 3000   // Arming delay in milliseconds
+#define NUM_MOTORS 4        // Number of motors
+
+// Motor structure to hold individual motor data
+struct Motor {
+  Servo esc;                    // Servo object for ESC control
+  int currentPulseWidth;        // Current pulse width in microseconds
+  int targetPulseWidth;         // Target pulse width in microseconds
+  int targetSpeedPercent;       // Target speed as percentage (0-100)
+  int pin;                      // GPIO pin number
+  String name;                  // Motor name for display
+};
+
+// Create array of 4 motors
+Motor motors[NUM_MOTORS] = {
+  {Servo(), PWM_MIN_US, PWM_MIN_US, 0, ESC1_PIN, "M1-FL"},  // Front Left
+  {Servo(), PWM_MIN_US, PWM_MIN_US, 0, ESC2_PIN, "M2-FR"},  // Front Right
+  {Servo(), PWM_MIN_US, PWM_MIN_US, 0, ESC3_PIN, "M3-RL"},  // Rear Left
+  {Servo(), PWM_MIN_US, PWM_MIN_US, 0, ESC4_PIN, "M4-RR"}   // Rear Right
+};
+
+// Global variables
+bool escArmed = false;                  // ESC arming status
+unsigned long lastUpdate = 0;
+unsigned long armingStartTime = 0;
+bool armingInProgress = false;
+String inputString = "";                // String to hold incoming serial data
+bool stringComplete = false;            // Flag for complete string received
+
+// Function prototypes
+void initializeAllESCs();
+void armAllESCs();
+void updateAllMotorSpeeds();
+void emergencyStopAll();
+void processSerialCommand();
+void setAllMotorsSpeed(int percent);
+void setIndividualMotorSpeed(int motorIndex, int percent);
+void blinkLED(int times, int delayMs);
+void printMotorStatus();
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("ESP32 Quad BLDC Motor ESC Control - 4 Motors Version");
+  Serial.println("===================================================");
+  
+  // Initialize pins
+  pinMode(LED_PIN, OUTPUT);
+  
+  // Configure all ESCs with ESP32Servo library
+  Serial.println("Configuring 4 ESCs with ESP32Servo library...");
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].esc.setPeriodHertz(50);       // Set PWM frequency to 50Hz
+    motors[i].esc.attach(motors[i].pin, PWM_MIN_US, PWM_MAX_US);
+    Serial.printf("- %s attached to GPIO %d\n", motors[i].name.c_str(), motors[i].pin);
+  }
+  
+  // Print PWM configuration details
+  Serial.println("\nPWM Configuration:");
+  Serial.printf("- Frequency: 50 Hz (20ms period)\n");
+  Serial.printf("- Pulse Width Range: %d μs to %d μs\n", PWM_MIN_US, PWM_MAX_US);
+  Serial.println("- Motor Layout: FL=Front Left, FR=Front Right, RL=Rear Left, RR=Rear Right");
+  
+  // Initialize all ESCs
+  initializeAllESCs();
+  
+  // Start arming sequence
+  armAllESCs();
+  
+  Serial.println("Setup complete. System ready.");
+  Serial.println("");
+  Serial.println("SPEED CONTROL COMMANDS:");
+  Serial.println("- Type 0-100: Set ALL motors to same speed (e.g., '25' for 25% all motors)");
+  Serial.println("- Type M1,50: Set Motor 1 to 50% (M1, M2, M3, M4 for individual control)");
+  Serial.println("- Type 'S': Emergency stop ALL motors");
+  Serial.println("- Type 'R': Restart system");
+  Serial.println("- Type 'T': Show current status of all motors");
+  Serial.println("- Type 'A': Re-arm all ESCs");
+  Serial.println("===================================================");
+  
+  blinkLED(3, 200); // Indicate successful setup
+}
+
+void loop() {
+  unsigned long currentTime = millis();
+  
+  // Handle arming sequence
+  if (armingInProgress && !escArmed) {
+    if (currentTime - armingStartTime >= ARMING_DELAY) {
+      escArmed = true;
+      armingInProgress = false;
+      Serial.println("ALL ESCs ARMED SUCCESSFULLY!");
+      Serial.println("All 4 motors ready for control - beeping should stop now!");
+      Serial.println("Type your commands and press Enter...");
+      blinkLED(5, 100); // Indicate arming complete
+    } else {
+      // Blink LED during arming
+      if ((currentTime / 250) % 2 == 0) {
+        digitalWrite(LED_PIN, HIGH);
+      } else {
+        digitalWrite(LED_PIN, LOW);
+      }
+    }
+  }
+  
+  // Process serial commands
+  processSerialCommand();
+  
+  // Update all motor speeds at regular intervals
+  if (currentTime - lastUpdate >= UPDATE_INTERVAL) {
+    if (escArmed) {
+      updateAllMotorSpeeds();
+    }
+    lastUpdate = currentTime;
+  }
+  
+  delay(1); // Small delay to prevent watchdog issues
+}
+
+void initializeAllESCs() {
+  Serial.println("Initializing all 4 ESCs with precise PWM timing...");
+  
+  // Set all motors to minimum PWM (1000μs - motors off)
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].esc.writeMicroseconds(PWM_MIN_US);
+    motors[i].currentPulseWidth = PWM_MIN_US;
+    motors[i].targetPulseWidth = PWM_MIN_US;
+    motors[i].targetSpeedPercent = 0;
+  }
+  
+  Serial.printf("All ESCs initialized with %dμs pulse width (motors off)\n", PWM_MIN_US);
+}
+
+void armAllESCs() {
+  Serial.println("Starting arming sequence for ALL 4 ESCs...");
+  Serial.println("IMPORTANT: Ensure ALL motors are secure and area is clear!");
+  
+  // Send arming signal to all ESCs (1000μs pulse)
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].esc.writeMicroseconds(PWM_ARM_US);
+  }
+  
+  // Start arming timer
+  armingStartTime = millis();
+  armingInProgress = true;
+  
+  Serial.printf("Sending %dμs arming signal to all 4 ESCs...\n", PWM_ARM_US);
+  Serial.printf("Arming in progress... Please wait %d seconds\n", ARMING_DELAY/1000);
+  Serial.println("LED will blink during arming - all beeping should stop when armed!");
+}
+
+void processSerialCommand() {
+  // Read serial input
+  while (Serial.available()) {
+    char inChar = (char)Serial.read();
+    
+    if (inChar == '\n' || inChar == '\r') {
+      stringComplete = true;
+    } else {
+      inputString += inChar;
+    }
+  }
+  
+  // Process complete command
+  if (stringComplete) {
+    inputString.trim(); // Remove whitespace
+    inputString.toUpperCase(); // Convert to uppercase for consistency
+    
+    if (inputString.length() > 0) {
+      char firstChar = inputString.charAt(0);
+      
+      // Handle single character commands
+      if (inputString.length() == 1) {
+        if (firstChar == 'S') {
+          emergencyStopAll();
+          Serial.println("EMERGENCY STOP ACTIVATED - ALL MOTORS STOPPED!");
+        } else if (firstChar == 'R') {
+          Serial.println("Restarting system...");
+          ESP.restart();
+        } else if (firstChar == 'T') {
+          printMotorStatus();
+        } else if (firstChar == 'A') {
+          Serial.println("Re-arming all ESCs...");
+          escArmed = false;
+          armAllESCs();
+        }
+      }
+      // Handle individual motor commands (M1,50 format)
+      else if (inputString.startsWith("M") && inputString.indexOf(',') > 0) {
+        int commaIndex = inputString.indexOf(',');
+        String motorStr = inputString.substring(1, commaIndex); // Get motor number
+        String speedStr = inputString.substring(commaIndex + 1); // Get speed value
+        
+        int motorNum = motorStr.toInt();
+        int speedValue = speedStr.toInt();
+        
+        if (motorNum >= 1 && motorNum <= 4 && speedValue >= 0 && speedValue <= 100) {
+          setIndividualMotorSpeed(motorNum - 1, speedValue); // Convert to 0-based index
+          Serial.printf("Setting %s to %d%%\n", motors[motorNum-1].name.c_str(), speedValue);
+        } else {
+          Serial.println("ERROR: Use format M1,50 (Motor 1-4, Speed 0-100)");
+        }
+      }
+      // Handle numeric speed commands for all motors
+      else if (isDigit(firstChar)) {
+        int speedValue = inputString.toInt();
+        if (speedValue >= 0 && speedValue <= 100) {
+          setAllMotorsSpeed(speedValue);
+          Serial.printf("Setting ALL motors to %d%%\n", speedValue);
+        } else {
+          Serial.println("ERROR: Speed must be 0-100");
+        }
+      }
+      // Handle unknown commands
+      else {
+        Serial.println("UNKNOWN COMMAND");
+        Serial.println("Valid commands:");
+        Serial.println("- 0-100 (all motors %), M1,50 (individual motor), S (stop), R (restart), T (status), A (arm)");
+      }
+    }
+    
+    // Clear the string for next command
+    inputString = "";
+    stringComplete = false;
+  }
+}
+
+void setAllMotorsSpeed(int percent) {
+  if (!escArmed) {
+    Serial.println("ERROR: ESCs not armed yet. Please wait for arming to complete.");
+    return;
+  }
+  
+  // Set all motors to the same speed
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    setIndividualMotorSpeed(i, percent);
+  }
+  
+  Serial.printf("All motors target set to %d%%\n", percent);
+}
+
+void setIndividualMotorSpeed(int motorIndex, int percent) {
+  if (motorIndex < 0 || motorIndex >= NUM_MOTORS) {
+    Serial.printf("ERROR: Invalid motor index %d\n", motorIndex);
+    return;
+  }
+  
+  if (!escArmed) {
+    Serial.println("ERROR: ESCs not armed yet. Please wait for arming to complete.");
+    return;
+  }
+  
+  // Constrain to safe range
+  percent = constrain(percent, 0, 100);
+  motors[motorIndex].targetSpeedPercent = percent;
+  
+  // Map percentage to pulse width in microseconds
+  if (percent == 0) {
+    motors[motorIndex].targetPulseWidth = PWM_MIN_US;  // 1000μs (motor off)
+  } else {
+    // Map 1-100% to 1000-2000μs range
+    motors[motorIndex].targetPulseWidth = map(percent, 1, 100, PWM_MIN_US + 10, PWM_MAX_US);
+  }
+  
+  Serial.printf("%s target: %d%% => %dμs\n", 
+                motors[motorIndex].name.c_str(), 
+                percent, 
+                motors[motorIndex].targetPulseWidth);
+}
+
+void updateAllMotorSpeeds() {
+  bool anyMotorChanging = false;
+  
+  // Update each motor individually
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    // Implement smooth acceleration/deceleration for each motor
+    int pulseDifference = motors[i].targetPulseWidth - motors[i].currentPulseWidth;
+    
+    if (abs(pulseDifference) <= MAX_ACCELERATION) {
+      // If difference is small, set directly to target
+      motors[i].currentPulseWidth = motors[i].targetPulseWidth;
+    } else {
+      // Limit acceleration/deceleration rate
+      if (pulseDifference > 0) {
+        motors[i].currentPulseWidth += MAX_ACCELERATION; // Accelerate
+      } else {
+        motors[i].currentPulseWidth -= MAX_ACCELERATION; // Decelerate
+      }
+      anyMotorChanging = true;
+    }
+    
+    // Ensure pulse width stays within bounds
+    motors[i].currentPulseWidth = constrain(motors[i].currentPulseWidth, PWM_MIN_US, PWM_MAX_US);
+    
+    // Send PWM signal to ESC
+    motors[i].esc.writeMicroseconds(motors[i].currentPulseWidth);
+  }
+  
+  // Debug output (only show when motors are changing)
+  static unsigned long lastPrint = 0;
+  if (anyMotorChanging && (millis() - lastPrint > 500)) { // Print every 500ms when changing
+    Serial.print("Motors: ");
+    for (int i = 0; i < NUM_MOTORS; i++) {
+      Serial.printf("%s:%d%% ", motors[i].name.c_str(), motors[i].targetSpeedPercent);
+    }
+    Serial.println();
+    lastPrint = millis();
+  }
+}
+
+void emergencyStopAll() {
+  // Immediate stop for all motors
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    motors[i].targetSpeedPercent = 0;
+    motors[i].targetPulseWidth = PWM_MIN_US;
+    motors[i].currentPulseWidth = PWM_MIN_US;
+    motors[i].esc.writeMicroseconds(PWM_MIN_US);
+  }
+  
+  // Disarm ESCs for safety
+  escArmed = false;
+  armingInProgress = false;
+  
+  // Visual indication
+  for (int i = 0; i < 10; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(50);
+    digitalWrite(LED_PIN, LOW);
+    delay(50);
+  }
+  
+  Serial.println("=== EMERGENCY STOP ACTIVATED ===");
+  Serial.println("ALL motors stopped - PWM set to 1000μs");
+  Serial.println("System disarmed for safety");
+  Serial.println("Send 'A' to re-arm or 'R' to restart system");
+}
+
+void printMotorStatus() {
+  Serial.println("\n=== MOTOR STATUS ===");
+  Serial.printf("System Armed: %s\n", escArmed ? "YES" : "NO");
+  Serial.println("Motor Details:");
+  
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    Serial.printf("- %s (GPIO %d): %d%% => %dμs\n", 
+                  motors[i].name.c_str(),
+                  motors[i].pin,
+                  motors[i].targetSpeedPercent, 
+                  motors[i].currentPulseWidth);
+  }
+  Serial.println("==================\n");
+}
+
+void blinkLED(int times, int delayMs) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(delayMs);
+    digitalWrite(LED_PIN, LOW);
+    delay(delayMs);
+  }
+}
+
+/*
+ * INSTALLATION INSTRUCTIONS:
+ * 
+ * 1. In Arduino IDE, go to Tools > Manage Libraries
+ * 2. Search for "ESP32Servo" and install it
+ * 3. Copy this code to Arduino IDE
+ * 4. Select your ESP32 board (ESP32 Dev Module)
+ * 5. Upload the code
+ * 6. Open Serial Monitor (115200 baud)
+ * 7. Wait for "ALL ESCs ARMED SUCCESSFULLY!" message
+ * 
+ * WIRING CONNECTIONS:
+ * - ESC 1 Signal → GPIO 13 (Front Left Motor)
+ * - ESC 2 Signal → GPIO 12 (Front Right Motor)
+ * - ESC 3 Signal → GPIO 14 (Rear Left Motor)
+ * - ESC 4 Signal → GPIO 27 (Rear Right Motor)
+ * - All ESC Grounds → ESP32 GND
+ * - ESC Power → External power supply (NOT ESP32!)
+ * 
+ * COMMAND EXAMPLES:
+ * - Type "25" → All motors to 25%
+ * - Type "M1,50" → Motor 1 to 50%
+ * - Type "M3,75" → Motor 3 to 75%
+ * - Type "T" → Show status of all motors
+ * - Type "S" → Emergency stop all motors
+ * 
+ * QUADCOPTER TESTING:
+ * - Perfect for testing quadcopter motors individually
+ * - Can simulate different flight conditions
+ * - Emergency stop stops all motors instantly
+ * 
+ * SAFETY REMINDERS:
+ * - Start with 10-15% for testing
+ * - Secure ALL motors/propellers firmly
+ * - Use proper power supply for ESCs
+ * - Keep emergency stop 'S' ready
+ * - Test one motor at a time initially
+ */
